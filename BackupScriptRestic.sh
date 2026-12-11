@@ -19,12 +19,15 @@
 #     The self-update (-S) compares versions and warns on a downgrade.
 #  6. Do NOT push to main directly. Deliver every change as a pull request
 #     to https://github.com/The12Forest/Debian-default-installer (file
-#     BackupScriptRestic.sh, base branch: main). Put the new SCRIPT_VERSION
-#     and a short summary of what changed and why into the PR title and
-#     description. Merging the PR publishes the update, because the
-#     self-update (-S) downloads from main. If you cannot create a pull
-#     request yourself, say so and hand over the finished change (diff or
+#     BackupScriptRestic.sh, base branch: main). If the GitHub MCP server
+#     (e.g. via MetaMCP) is available, use it to create the branch, commit
+#     and pull request yourself. Put the new SCRIPT_VERSION and a short
+#     summary of what changed and why into the PR title and description.
+#     Merging the PR publishes the update, because the self-update (-S)
+#     downloads from main. If the MCP is not available or you cannot create
+#     a pull request, say so and hand over the finished change (diff or
 #     full file) instead.
+#     Mcp is als MetaMCP teil zu finden
 # =============================================================================
 export HOME="${HOME:-/root}"
 
@@ -36,7 +39,7 @@ export HOME="${HOME:-/root}"
 
 # Single place for the version number -- referenced everywhere (title, help,
 # etc.) from here so it only needs to be maintained in one spot.
-SCRIPT_VERSION="4.3"
+SCRIPT_VERSION="4.6"
 
 # Where the self-update (-S / TUI menu: S) downloads the newest version of
 # this script from. Can be overridden for testing, e.g.:
@@ -3350,7 +3353,7 @@ menu_settings() {
         printf "  ${C_BOLD}4)${C_RESET}  Check repository init\n"
         printf "  ${C_BOLD}C)${C_RESET}  Cleanup / prune\n"
         printf "  ${C_BOLD}U)${C_RESET}  Update restic\n"
-        printf "  ${C_BOLD}S)${C_RESET}  Update this script (from GitHub)\n"
+        printf "  ${C_BOLD}S)${C_RESET}  Update this script\n"
         printf "${C_DIM}  ── Configuration ─────────────────────────${C_RESET}\n"
         printf "  ${C_BOLD}5)${C_RESET}  Edit configuration\n"
         printf "  ${C_BOLD}6)${C_RESET}  Restart initial setup\n"
