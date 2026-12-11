@@ -9,7 +9,7 @@ export HOME="${HOME:-/root}"
 
 # Single place for the version number -- referenced everywhere (title, help,
 # etc.) from here so it only needs to be maintained in one spot.
-SCRIPT_VERSION="4.0"
+SCRIPT_VERSION="4.2"
 
 SCRIPT_PATH="$(realpath "$0")"
 # Portable by default: config next to the script. The installed copy at
@@ -2406,7 +2406,7 @@ cancel_running_task() {
     if [ -z "$worker_pid" ]; then
         echo ">> Could not clearly identify the worker process."
         echo ">> Trying to stop restic directly instead..."
-        pkill -TERM -f "restic .*backup" 2>/dev/null || true
+        pkill -TERM -f "restic .*(backup|restore)" 2>/dev/null || true
     else
         echo ">> Sending SIGTERM to process $worker_pid ..."
         kill -TERM "$worker_pid" 2>/dev/null || true
@@ -2420,7 +2420,7 @@ cancel_running_task() {
 
     if tmux has-session -t "$TMUX_SESSION" 2>/dev/null; then
         echo ">> Session still running after 30s. Forcing a harder stop..."
-        pkill -KILL -f "restic .*backup" 2>/dev/null || true
+        pkill -KILL -f "restic .*(backup|restore)" 2>/dev/null || true
         sleep 2
         if tmux has-session -t "$TMUX_SESSION" 2>/dev/null; then
             echo ">> WARNING: the session is still running."
@@ -2643,6 +2643,449 @@ menu_action_unlock() {
 
 menu_action_force_unlock() {
     launch_and_attach "Force_unlock" "-U" "-Z"
+}
+
+# ==========================================
+# Restore: pick repo -> host -> folder/file in the snapshot -> local target
+# The actual restore runs as a background worker in tmux (flag -R), exactly
+# like a backup. TUI and worker talk through a small job file (no secrets in
+# it, the worker loads the repo credentials from the config itself).
+# ==========================================
+BROWSE_RESULT=""
+BROWSE_TYPE=""
+RESTORE_PID=""
+
+# restic call against the currently loaded repo context (load_repo_context)
+_restic_repo() {
+    restic "${RESTIC_EXTRA_OPTS[@]}" "${REPO_OPTS[@]}" \
+        -r "$REPO_URL" --password-file "$REPO_PW_FILE" "$@"
+}
+
+# ---------------------------------------------------------------------------
+# Explorer inside a snapshot (one `restic ls` per folder level)
+# Result: BROWSE_RESULT (path) + BROWSE_TYPE (dir|file). Returns 1 on cancel.
+# ---------------------------------------------------------------------------
+restic_browse() {
+    local snap="$1"
+    local cur="/" page=0 per_page=20
+    BROWSE_RESULT=""; BROWSE_TYPE=""
+
+    while true; do
+        local listing rc=0
+        listing=$(_restic_repo ls --json "$snap" "$cur" 2>/dev/null) || rc=$?
+        if [ "$rc" -ne 0 ]; then
+            echo ">> ERROR: could not list '$cur' in the snapshot."
+            read -rp "   Press Enter to continue..."
+            return 1
+        fi
+
+        # Only direct children of $cur, folders first (the listing may also
+        # contain the folder itself and, depending on version, deeper levels)
+        local -a b_type=() b_name=()
+        local t n
+        while IFS=$'\t' read -r t n; do
+            [ -z "$n" ] && continue
+            b_type+=("$t"); b_name+=("$n")
+        done < <(jq -rs --arg cur "$cur" '
+            [ .[] | select(.struct_type == "node") | select(.path != $cur) ]
+            | map(select(((.path | sub("/[^/]+$"; "")) as $p
+                          | ($p == $cur) or ($p == "" and $cur == "/"))))
+            | sort_by([(.type != "dir"), .name])
+            | .[] | [.type, .name] | @tsv' <<<"$listing")
+
+        local total=${#b_name[@]}
+        local pages=$(( (total + per_page - 1) / per_page ))
+        [ "$pages" -lt 1 ] && pages=1
+        [ "$page" -ge "$pages" ] && page=$((pages - 1))
+        local start=$((page * per_page)) end=$(( (page + 1) * per_page ))
+        [ "$end" -gt "$total" ] && end=$total
+
+        clear
+        echo "=========================================="
+        echo "   SELECT SOURCE (inside the backup)"
+        echo "=========================================="
+        echo "  Snapshot: ${snap:0:8}"
+        echo "  Folder:   $cur"
+        echo "------------------------------------------"
+        [ "$total" -eq 0 ] && echo "  (empty)"
+        local i tag
+        for ((i = start; i < end; i++)); do
+            case "${b_type[$i]}" in
+                dir)     tag="D" ;;
+                symlink) tag="L" ;;
+                *)       tag="F" ;;
+            esac
+            printf "  %3d) [%s] %s\n" "$((i + 1))" "$tag" "${b_name[$i]}"
+        done
+        echo "------------------------------------------"
+        [ "$pages" -gt 1 ] && echo "  Page $((page + 1))/$pages   (N = next, P = previous)"
+        echo "  <number>  open folder / pick file"
+        echo "  S)  Select THIS folder ($cur)"
+        echo "  U)  Up one level"
+        echo "  0)  Cancel"
+        read -rp "  Choice: " c
+
+        case "$c" in
+            0)    return 1 ;;
+            [Ss]) BROWSE_RESULT="$cur"; BROWSE_TYPE="dir"; return 0 ;;
+            [Uu]) if [ "$cur" != "/" ]; then cur=$(dirname -- "$cur"); page=0; fi ;;
+            [Nn]) [ $((page + 1)) -lt "$pages" ] && page=$((page + 1)) ;;
+            [Pp]) [ "$page" -gt 0 ] && page=$((page - 1)) ;;
+            *)
+                if [[ "$c" =~ ^[0-9]+$ ]] && [ "$c" -ge 1 ] && [ "$c" -le "$total" ]; then
+                    local idx=$((c - 1))
+                    local full="${cur%/}/${b_name[$idx]}"
+                    if [ "${b_type[$idx]}" = "dir" ]; then
+                        cur="$full"; page=0
+                    elif tui_confirm "Restore only the file '${b_name[$idx]}'?" "y"; then
+                        BROWSE_RESULT="$full"; BROWSE_TYPE="file"; return 0
+                    fi
+                fi
+                ;;
+        esac
+    done
+}
+
+# ---------------------------------------------------------------------------
+# Explorer for the local target folder.
+# Result: BROWSE_RESULT (absolute path). Returns 1 on cancel.
+# T lets you type a path that does not exist yet (it is created on restore).
+# ---------------------------------------------------------------------------
+local_browse() {
+    local cur="${1:-/}" page=0 per_page=20
+    BROWSE_RESULT=""
+
+    while true; do
+        [ -d "$cur" ] || cur="/"
+        local -a dirs=()
+        mapfile -t dirs < <(find -L "$cur" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' 2>/dev/null | sort)
+
+        local total=${#dirs[@]}
+        local pages=$(( (total + per_page - 1) / per_page ))
+        [ "$pages" -lt 1 ] && pages=1
+        [ "$page" -ge "$pages" ] && page=$((pages - 1))
+        local start=$((page * per_page)) end=$(( (page + 1) * per_page ))
+        [ "$end" -gt "$total" ] && end=$total
+
+        clear
+        echo "=========================================="
+        echo "   SELECT TARGET FOLDER (this computer)"
+        echo "=========================================="
+        echo "  Folder:   $cur"
+        echo "------------------------------------------"
+        [ "$total" -eq 0 ] && echo "  (no subfolders)"
+        local i
+        for ((i = start; i < end; i++)); do
+            printf "  %3d) [D] %s\n" "$((i + 1))" "${dirs[$i]}"
+        done
+        echo "------------------------------------------"
+        [ "$pages" -gt 1 ] && echo "  Page $((page + 1))/$pages   (N = next, P = previous)"
+        echo "  <number>  open folder"
+        echo "  S)  Select THIS folder ($cur)"
+        echo "  T)  Type a path (may not exist yet)"
+        echo "  U)  Up one level"
+        echo "  0)  Cancel"
+        read -rp "  Choice: " c
+
+        case "$c" in
+            0)    return 1 ;;
+            [Ss]) BROWSE_RESULT="$cur"; return 0 ;;
+            [Tt])
+                tui_input "Target path" "$cur" "Absolute path. Created automatically if it does not exist."
+                if [[ "$TUI_RESULT" == /* ]]; then
+                    BROWSE_RESULT=$(realpath -m -- "$TUI_RESULT")
+                    return 0
+                fi
+                echo "  >> Path must be absolute (start with /)."; sleep 1
+                ;;
+            [Uu]) if [ "$cur" != "/" ]; then cur=$(dirname -- "$cur"); page=0; fi ;;
+            [Nn]) [ $((page + 1)) -lt "$pages" ] && page=$((page + 1)) ;;
+            [Pp]) [ "$page" -gt 0 ] && page=$((page - 1)) ;;
+            *)
+                if [[ "$c" =~ ^[0-9]+$ ]] && [ "$c" -ge 1 ] && [ "$c" -le "$total" ]; then
+                    cur="${cur%/}/${dirs[$((c - 1))]}"; page=0
+                fi
+                ;;
+        esac
+    done
+}
+
+# ---------------------------------------------------------------------------
+# Guided selection for one loaded repo: host -> source -> target -> summary.
+# Sets RESTORE_JOB_* globals. Returns 0 only when the user confirmed.
+# ---------------------------------------------------------------------------
+_restore_select() {
+    local repo_idx="$1" repo_label="$2"
+
+    # Same silent stale-lock cleanup the other read actions do
+    restic "${RESTIC_UNLOCK_OPTS[@]}" "${REPO_OPTS[@]}" \
+        -r "$REPO_URL" --password-file "$REPO_PW_FILE" unlock &>/dev/null || true
+
+    echo ">> Loading the latest snapshot of every host from '$repo_label'..."
+    local groups rc=0
+    groups=$(_restic_repo snapshots --latest 1 --group-by host --json 2>/dev/null) || rc=$?
+    if [ "$rc" -ne 0 ] || [ "$(jq 'length' <<<"$groups" 2>/dev/null || echo 0)" -eq 0 ]; then
+        echo ">> No snapshots found, or the repository is not reachable."
+        read -rp "   Press Enter to continue..."
+        return 1
+    fi
+
+    local -a h_name=() h_snap=() h_time=() h_paths=()
+    local hn sid st sp
+    while IFS=$'\t' read -r hn sid st sp; do
+        h_name+=("$hn"); h_snap+=("$sid"); h_time+=("$st"); h_paths+=("$sp")
+    done < <(jq -r '.[] | .snapshots[0] as $s
+        | [(.group_key.hostname // "?"), $s.id, $s.time, (($s.paths // []) | join(","))]
+        | @tsv' <<<"$groups")
+
+    # --- Host ---
+    clear
+    echo "=========================================="
+    echo "   SELECT HOST (latest snapshot of each)"
+    echo "=========================================="
+    echo "  Repository: $repo_label"
+    echo "------------------------------------------"
+    local this_host; this_host=$(get_hostname)
+    local i t mark
+    for ((i = 0; i < ${#h_name[@]}; i++)); do
+        t="${h_time[$i]%%.*}"; t="${t/T/ }"
+        mark=""; [ "${h_name[$i]}" = "$this_host" ] && mark="  <- this host"
+        printf "  %d) %-20s %s  %s  [%s]%s\n" "$((i + 1))" "${h_name[$i]}" \
+            "${h_snap[$i]:0:8}" "$t" "${h_paths[$i]}" "$mark"
+    done
+    echo "  0) Back"
+    echo "=========================================="
+    read -rp "  Choice: " hchoice
+    if ! [[ "$hchoice" =~ ^[0-9]+$ ]] || [ "$hchoice" -lt 1 ] || [ "$hchoice" -gt "${#h_name[@]}" ]; then
+        return 1
+    fi
+    local hidx=$((hchoice - 1))
+    local snap_id="${h_snap[$hidx]}" host_sel="${h_name[$hidx]}"
+    local snap_time="${h_time[$hidx]%%.*}"; snap_time="${snap_time/T/ }"
+
+    # --- Source (inside the backup) ---
+    restic_browse "$snap_id" || return 1
+    local src="$BROWSE_RESULT" src_type="$BROWSE_TYPE"
+
+    # --- Target (this computer) ---
+    local_browse "/" || return 1
+    local dst="$BROWSE_RESULT"
+
+    # --- Summary + confirmation ---
+    clear
+    echo "=========================================="
+    echo "   RESTORE - SUMMARY"
+    echo "=========================================="
+    echo "  Repository: $repo_label"
+    echo "  Host:       $host_sel"
+    echo "  Snapshot:   ${snap_id:0:8}  ($snap_time)"
+    echo "  Source:     $src   [$src_type, inside the backup]"
+    echo "  Target:     $dst"
+    echo "------------------------------------------"
+    if [ "$src_type" = "dir" ]; then
+        echo "  The CONTENT of '$src' is restored directly into '$dst'."
+    else
+        echo "  The file is restored as '$dst/$(basename -- "$src")'."
+    fi
+
+    local default_ans="y"
+    if [ -d "$dst" ] && [ -n "$(ls -A -- "$dst" 2>/dev/null)" ]; then
+        default_ans="n"
+        echo ""
+        printf "${C_YELLOW}  WARNING: the target folder is NOT empty.${C_RESET}\n"
+        printf "${C_YELLOW}  Existing files with the same name will be overwritten.${C_RESET}\n"
+        echo "  Current content of '$dst':"
+        ls -lAh -- "$dst" | head -n 31
+        local entries; entries=$(ls -A -- "$dst" | wc -l)
+        [ "$entries" -gt 30 ] && echo "  ... ($entries entries in total)"
+    fi
+    if [ "$dst" = "/" ]; then
+        printf "${C_RED}  DANGER: the target is the system root /.${C_RESET}\n"
+        default_ans="n"
+    fi
+    echo "=========================================="
+    local question="Start the restore?"
+    [ "$default_ans" = "n" ] && question="Start the restore and overwrite existing files?"
+    if ! tui_confirm "$question" "$default_ans"; then
+        echo "  Cancelled."; sleep 1
+        return 1
+    fi
+
+    RESTORE_JOB_JSON=$(jq -n \
+        --arg idx "$repo_idx" --arg label "$repo_label" --arg host "$host_sel" \
+        --arg snap "$snap_id" --arg src "$src" --arg type "$src_type" --arg dst "$dst" \
+        '{repo_idx:$idx, repo_label:$label, host:$host, snapshot:$snap, source:$src, source_type:$type, target:$dst}')
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# TUI entry point: choose repository, run the guided selection, start worker
+# ---------------------------------------------------------------------------
+menu_restore() {
+    require_jq
+    if [ "$EUID" -ne 0 ]; then
+        echo ">> ERROR: restore runs as a background task and requires root privileges."
+        sleep 2; return 1
+    fi
+    if [ ! -f "$CONFIG_FILE" ]; then
+        echo ">> ERROR: no configuration found. Please run the setup first."
+        sleep 2; return 1
+    fi
+    if tmux has-session -t "$TMUX_SESSION" 2>/dev/null; then
+        echo ">> A task is already running in the background (session: $TMUX_SESSION)."
+        echo ">> Attach with: sudo $0 -A"
+        sleep 3; return 1
+    fi
+
+    local copy_count; copy_count=$(jq '.copies | length' "$CONFIG_FILE" 2>/dev/null || echo 0)
+
+    clear
+    echo "=========================================="
+    echo "   RESTORE FROM A SNAPSHOT"
+    echo "=========================================="
+    echo "  Which repository do you want to restore from?"
+    echo "------------------------------------------"
+    echo "  1) Main repository  [$(jq -r '.main.type // "?"' "$CONFIG_FILE")]"
+    local i c_name c_type c_enabled
+    for ((i = 0; i < copy_count; i++)); do
+        c_name=$(jq -r ".copies[$i].name // \"Copy #$((i+1))\"" "$CONFIG_FILE")
+        c_type=$(jq -r ".copies[$i].type // \"?\"" "$CONFIG_FILE")
+        c_enabled=$(jq_bool ".copies[$i].enabled" "$CONFIG_FILE")
+        if [ "$c_enabled" = "true" ]; then
+            echo "  $((i + 2))) $c_name  [$c_type]"
+        else
+            echo "  $((i + 2))) $c_name  [$c_type]  (disabled)"
+        fi
+    done
+    echo "  0) Back"
+    echo "=========================================="
+    read -rp "  Choice: " rchoice
+
+    local repo_idx="" repo_label=""
+    if [ "$rchoice" = "1" ]; then
+        repo_idx="main"; repo_label="Main repository"
+    elif [[ "$rchoice" =~ ^[0-9]+$ ]] && [ "$rchoice" -ge 2 ] && [ "$rchoice" -le $((copy_count + 1)) ]; then
+        repo_idx=$((rchoice - 2))
+        repo_label=$(jq -r ".copies[$repo_idx].name // \"Copy #$((repo_idx+1))\"" "$CONFIG_FILE")
+    else
+        return 0
+    fi
+
+    load_restic_extra_opts
+    if ! load_repo_context "$repo_idx"; then
+        echo ">> ERROR: could not load the repository '$repo_label'."
+        sleep 2; return 1
+    fi
+
+    local sel_rc=0
+    RESTORE_JOB_JSON=""
+    _restore_select "$repo_idx" "$repo_label" || sel_rc=$?
+    cleanup_repo_context
+    [ "$sel_rc" -ne 0 ] && return 0
+
+    mkdir -p "$LOG_DIR"
+    chmod 700 "$LOG_DIR"
+    local job="$LOG_DIR/restore-job.json"
+    printf '%s\n' "$RESTORE_JOB_JSON" > "$job"
+    chmod 600 "$job"
+    launch_and_attach "Restore" "-R" "-Z" || rm -f "$job"
+}
+
+# ---------------------------------------------------------------------------
+# Worker (runs inside tmux via -R -Z). Cancel = SIGTERM (cancel_running_task).
+# ---------------------------------------------------------------------------
+_restore_abort() {
+    echo ""
+    echo ">> Restore cancelled -- stopping restic..."
+    if [ -n "$RESTORE_PID" ]; then
+        # Take the subshell down first so it cannot send a failure notification
+        local kids; kids=$(pgrep -P "$RESTORE_PID" 2>/dev/null)
+        kill -TERM "$RESTORE_PID" 2>/dev/null || true
+        # shellcheck disable=SC2086
+        [ -n "$kids" ] && kill -TERM $kids 2>/dev/null
+        wait "$RESTORE_PID" 2>/dev/null || true
+    fi
+    cleanup_repo_context
+    echo ">> Restore stopped. Files restored so far remain in the target folder."
+    exit 130
+}
+
+run_restore() {
+    echo "=========================================="
+    echo ">> Starting restore"
+    echo "=========================================="
+
+    require_jq
+    local job="$LOG_DIR/restore-job.json"
+    if [ ! -f "$CONFIG_FILE" ]; then echo ">> ERROR: no configuration found."; exit 1; fi
+    if [ ! -f "$job" ]; then echo ">> ERROR: restore job file not found ($job)."; exit 1; fi
+
+    local repo_idx repo_label host snap src src_type dst
+    repo_idx=$(jq   -r '.repo_idx    // ""' "$job")
+    repo_label=$(jq -r '.repo_label  // ""' "$job")
+    host=$(jq       -r '.host        // ""' "$job")
+    snap=$(jq       -r '.snapshot    // ""' "$job")
+    src=$(jq        -r '.source      // ""' "$job")
+    src_type=$(jq   -r '.source_type // ""' "$job")
+    dst=$(jq        -r '.target      // ""' "$job")
+    rm -f "$job"   # a job runs exactly once
+
+    if [ -z "$repo_idx" ] || [ -z "$snap" ] || [ -z "$src" ] || [ -z "$dst" ]; then
+        echo ">> ERROR: incomplete restore job."; exit 1
+    fi
+
+    echo "  Repository: $repo_label"
+    echo "  Host:       $host"
+    echo "  Snapshot:   ${snap:0:8}"
+    echo "  Source:     $src ($src_type)"
+    echo "  Target:     $dst"
+    echo "------------------------------------------"
+
+    load_restic_extra_opts
+    if ! load_repo_context "$repo_idx"; then
+        echo ">> ERROR: could not load repository '$repo_label'."; exit 1
+    fi
+
+    if ! mkdir -p -- "$dst"; then
+        echo ">> ERROR: could not create target folder '$dst'."
+        cleanup_repo_context; exit 1
+    fi
+
+    # Folder: restore "<snap>:<folder>" -> its CONTENT lands directly in the target.
+    # File:   restore "<snap>:<parent folder>" and include only that file.
+    local from="${snap}:${src}"
+    local include_args=()
+    if [ "$src_type" = "file" ]; then
+        local parent base esc
+        parent=$(dirname -- "$src"); base=$(basename -- "$src")
+        esc=$(printf '%s' "$base" | sed 's/[][*?\\]/\\&/g')
+        from="${snap}:${parent}"
+        include_args=(--include "/${esc}")
+    fi
+
+    # restic runs in the background and we `wait`, so a SIGTERM (cancel) is
+    # handled immediately instead of after restic finishes.
+    trap '_restore_abort' SIGTERM SIGINT SIGHUP
+    run_restic "restore" restic \
+        "${RESTIC_EXTRA_OPTS[@]}" \
+        "${REPO_OPTS[@]}" \
+        -r "$REPO_URL" \
+        --password-file "$REPO_PW_FILE" \
+        restore "$from" --target "$dst" "${include_args[@]}" &
+    RESTORE_PID=$!
+    local rc=0
+    wait "$RESTORE_PID" || rc=$?
+    RESTORE_PID=""
+    trap - SIGTERM SIGINT SIGHUP
+
+    cleanup_repo_context
+    echo ""
+    if [ "$rc" -eq 0 ]; then
+        echo ">> Restore finished successfully."
+    else
+        echo ">> Restore FAILED (exit code $rc)."
+        exit 1
+    fi
 }
 
 # ==========================================
@@ -2869,11 +3312,13 @@ menu_settings() {
         printf "${C_DIM}  ── Snapshots & maintenance ───────────────${C_RESET}\n"
         printf "  ${C_BOLD}1)${C_RESET}  Snapshots for this host\n"
         printf "  ${C_BOLD}2)${C_RESET}  Snapshots for ${C_BOLD}ALL${C_RESET} hosts\n"
+        printf "  ${C_BOLD}R)${C_RESET}  Restore a folder/file from a snapshot\n"
         printf "  ${C_BOLD}3)${C_RESET}  Unlock repositories\n"
         printf "  ${C_BOLD}F)${C_RESET}  Repository force-unlock\n"
         printf "  ${C_BOLD}4)${C_RESET}  Check repository init\n"
         printf "  ${C_BOLD}C)${C_RESET}  Cleanup / prune\n"
-        printf "  ${C_BOLD}R)${C_RESET}  Update restic\n"
+        printf "  ${C_BOLD}U)${C_RESET}  Update restic\n"
+        printf "  ${C_BOLD}S)${C_RESET}  Update this script (from GitHub)\n"
         printf "${C_DIM}  ── Configuration ─────────────────────────${C_RESET}\n"
         printf "  ${C_BOLD}5)${C_RESET}  Edit configuration\n"
         printf "  ${C_BOLD}6)${C_RESET}  Restart initial setup\n"
@@ -2904,11 +3349,13 @@ menu_settings() {
             [Xx]) cancel_running_task ;;
             1)    menu_action_unlock_view() { :; }; run_action_all_repos "snapshots" ;;
             2)    run_action_all_repos "snapshots_all" ;;
+            [Rr]) menu_restore ;;
             3)    menu_action_unlock ;;
             [Ff]) menu_action_force_unlock ;;
             4)    run_action_all_repos "init" ;;
             [Cc]) run_manual_cleanup ;;
-            [Rr]) update_restic ;;
+            [Uu]) update_restic ;;
+            [Ss]) update_script "menu" ;;
             5)    menu_edit_configs ;;
             6)    do_setup_wizard ;;
             7)    menu_toggle_copies ;;
@@ -2993,6 +3440,248 @@ install_script() {
 }
 
 # ==========================================
+# Script self-update (GitHub)
+# Downloads the newest script, validates it, replaces the running copy (and
+# the installed /usr/local/bin copy if that is a separate file) and prints a
+# git-style summary of what changed.
+# For testing, the source can be overridden:
+#   RESTIC_BACKUP_UPDATE_URL=file:///path/to/script.sh
+# ==========================================
+SCRIPT_UPDATE_URL="${RESTIC_BACKUP_UPDATE_URL:-https://raw.githubusercontent.com/The12Forest/Debian-default-installer/refs/heads/main/BackupScriptRestic.sh}"
+SCRIPT_INSTALLED_COPY="/usr/local/bin/restic-backup"
+
+DS_ADDED=0; DS_CHANGED=0; DS_REMOVED=0; DS_HUNKS=0
+DS_BYTES_ADDED=0; DS_BYTES_REMOVED=0
+
+# Replace TARGET with SRC atomically: copy to a temp file in the SAME
+# directory, keep TARGET's permissions/owner, then rename over it. The rename
+# gives the file a new inode, so a bash process that is currently running the
+# old file is not disturbed.
+_atomic_replace() {
+    local target="$1" src="$2" stage
+    stage=$(mktemp "$(dirname -- "$target")/.restic-backup-update.XXXXXX") || return 1
+    if cp -- "$src" "$stage"; then
+        chmod --reference="$target" "$stage" 2>/dev/null || chmod 755 "$stage"
+        chown --reference="$target" "$stage" 2>/dev/null || true
+        mv -f -- "$stage" "$target" && return 0
+    fi
+    rm -f -- "$stage"
+    return 1
+}
+
+# Line and byte statistics between two files -> DS_* globals.
+# "changed" = lines that exist in both versions but were modified.
+_diff_stats() {
+    local old="$1" new="$2" line a b op c d n1 n2
+    DS_ADDED=0; DS_CHANGED=0; DS_REMOVED=0; DS_HUNKS=0
+    while IFS= read -r line; do
+        [[ "$line" =~ ^([0-9]+)(,([0-9]+))?([acd])([0-9]+)(,([0-9]+))?$ ]] || continue
+        a="${BASH_REMATCH[1]}"; b="${BASH_REMATCH[3]:-$a}"
+        op="${BASH_REMATCH[4]}"
+        c="${BASH_REMATCH[5]}"; d="${BASH_REMATCH[7]:-$c}"
+        n1=$((b - a + 1)); n2=$((d - c + 1))
+        DS_HUNKS=$((DS_HUNKS + 1))
+        case "$op" in
+            a) DS_ADDED=$((DS_ADDED + n2)) ;;
+            d) DS_REMOVED=$((DS_REMOVED + n1)) ;;
+            c)
+                if [ "$n1" -le "$n2" ]; then
+                    DS_CHANGED=$((DS_CHANGED + n1)); DS_ADDED=$((DS_ADDED + n2 - n1))
+                else
+                    DS_CHANGED=$((DS_CHANGED + n2)); DS_REMOVED=$((DS_REMOVED + n1 - n2))
+                fi
+                ;;
+        esac
+    done < <(LC_ALL=C diff "$old" "$new" 2>/dev/null)
+
+    # Bytes: every added/removed line counts with its newline
+    read -r DS_BYTES_ADDED DS_BYTES_REMOVED < <(
+        LC_ALL=C diff -U0 "$old" "$new" 2>/dev/null \
+        | LC_ALL=C awk 'NR<=2{next} /^\+/{a+=length($0)} /^-/{r+=length($0)} END{print a+0, r+0}')
+}
+
+_update_script_run() {
+    local mode="$1" tmp="$2"
+    local url="$SCRIPT_UPDATE_URL"
+    case "$url" in http*) url="${url}?nocache=$(date +%s)" ;; esac
+
+    echo "  Source: $SCRIPT_UPDATE_URL"
+    echo "  Target: $SCRIPT_PATH"
+    echo ""
+    echo ">> Downloading the newest version..."
+    if ! curl -fsSL --connect-timeout 15 --max-time 120 \
+            -H "Cache-Control: no-cache" -o "$tmp" "$url"; then
+        echo ">> ERROR: download failed (no network, or the file does not exist)."
+        return 1
+    fi
+
+    # --- Validate before touching anything ---------------------------------
+    if [ ! -s "$tmp" ]; then
+        echo ">> ERROR: the downloaded file is empty. Nothing was changed."; return 1
+    fi
+    if ! head -n 1 "$tmp" | grep -q '^#!.*bash'; then
+        echo ">> ERROR: the download is not a bash script (error page?). Nothing was changed."; return 1
+    fi
+    if ! grep -q '^SCRIPT_VERSION=' "$tmp"; then
+        echo ">> ERROR: the download has no SCRIPT_VERSION -- wrong file? Nothing was changed."; return 1
+    fi
+    if ! bash -n "$tmp" 2>/dev/null; then
+        echo ">> ERROR: the download has a syntax error. Nothing was changed."; return 1
+    fi
+
+    local new_ver; new_ver=$(grep -m1 '^SCRIPT_VERSION=' "$tmp" | cut -d'"' -f2)
+
+    # Is a separate installed copy (/usr/local/bin/restic-backup) out of date?
+    local sync_installed=false
+    if [ -f "$SCRIPT_INSTALLED_COPY" ] \
+       && [ "$(realpath "$SCRIPT_INSTALLED_COPY")" != "$SCRIPT_PATH" ] \
+       && ! cmp -s "$SCRIPT_INSTALLED_COPY" "$tmp"; then
+        sync_installed=true
+    fi
+    local main_same=false
+    cmp -s "$SCRIPT_PATH" "$tmp" && main_same=true
+
+    if $main_same && ! $sync_installed; then
+        echo ">> Already up to date (v$new_ver). Nothing to do."
+        return 0
+    fi
+
+    # The file whose changes we report: the running script, or (if that one
+    # is already current) the installed copy.
+    local stat_old="$SCRIPT_PATH" shown_target="$SCRIPT_PATH"
+    if $main_same; then stat_old="$SCRIPT_INSTALLED_COPY"; shown_target="$SCRIPT_INSTALLED_COPY"; fi
+    local old_ver; old_ver=$(grep -m1 '^SCRIPT_VERSION=' "$stat_old" | cut -d'"' -f2)
+    [ -z "$old_ver" ] && old_ver="?"
+
+    if ! $main_same && [ ! -w "$(dirname -- "$SCRIPT_PATH")" ]; then
+        echo ">> ERROR: no write permission for $(dirname -- "$SCRIPT_PATH") -- run with sudo."
+        return 1
+    fi
+
+    # --- Downgrade protection ----------------------------------------------
+    if [ "$old_ver" != "?" ] && [ "$new_ver" != "$old_ver" ] \
+       && [ "$(printf '%s\n%s\n' "$old_ver" "$new_ver" | sort -V | head -n 1)" = "$new_ver" ]; then
+        printf "${C_YELLOW}  WARNING: the online version (v%s) is OLDER than this script (v%s).${C_RESET}\n" "$new_ver" "$old_ver"
+        echo "  Installing it would remove newer features. (Did you push your latest"
+        echo "  version to GitHub?)"
+        if [ ! -t 0 ] || ! tui_confirm "Install the older version anyway?" "n"; then
+            echo "  Update cancelled. Nothing was changed."
+            return 1
+        fi
+    elif [ "$new_ver" = "$old_ver" ]; then
+        echo ">> Note: same version number (v$new_ver), but the content differs."
+    fi
+
+    # --- Statistics (computed against the OLD file, before replacing) ------
+    local old_size new_size old_lines new_lines old_sha new_sha
+    old_size=$(stat -c %s "$stat_old"); new_size=$(stat -c %s "$tmp")
+    old_lines=$(wc -l < "$stat_old");   new_lines=$(wc -l < "$tmp")
+    old_sha=$(sha256sum "$stat_old" | cut -c1-12)
+    new_sha=$(sha256sum "$tmp"      | cut -c1-12)
+    _diff_stats "$stat_old" "$tmp"
+
+    # --- Install ------------------------------------------------------------
+    echo ">> Installing v$new_ver ..."
+    local old_copy="${SCRIPT_PATH}.bak"
+    if ! $main_same; then
+        if ! cp -p -- "$SCRIPT_PATH" "$old_copy"; then
+            echo ">> ERROR: could not create the backup copy $old_copy. Nothing was changed."
+            return 1
+        fi
+        if ! _atomic_replace "$SCRIPT_PATH" "$tmp"; then
+            echo ">> ERROR: could not replace $SCRIPT_PATH (the old version is untouched)."
+            return 1
+        fi
+    fi
+    if $sync_installed; then
+        local inst_bak="${SCRIPT_INSTALLED_COPY}.bak"
+        cp -p -- "$SCRIPT_INSTALLED_COPY" "$inst_bak" 2>/dev/null || true
+        $main_same && old_copy="$inst_bak"
+        if _atomic_replace "$SCRIPT_INSTALLED_COPY" "$tmp"; then
+            echo ">> Installed copy updated too: $SCRIPT_INSTALLED_COPY"
+        else
+            echo ">> WARNING: could not update the installed copy $SCRIPT_INSTALLED_COPY."
+        fi
+    fi
+
+    # --- git-style summary -------------------------------------------------
+    local ins=$((DS_ADDED + DS_CHANGED)) del=$((DS_REMOVED + DS_CHANGED))
+    local total=$((ins + del)) width=40 plus minus
+    plus=$ins; minus=$del
+    if [ "$total" -gt "$width" ]; then
+        plus=$(( ins * width / total )); minus=$(( del * width / total ))
+        [ "$ins" -gt 0 ] && [ "$plus"  -eq 0 ] && plus=1
+        [ "$del" -gt 0 ] && [ "$minus" -eq 0 ] && minus=1
+    fi
+    local ins_word="insertions" del_word="deletions"
+    [ "$ins" -eq 1 ] && ins_word="insertion"
+    [ "$del" -eq 1 ] && del_word="deletion"
+
+    echo ""
+    echo "=========================================="
+    printf "  ${C_BOLD}Updated:${C_RESET}  v%s  ->  v%s\n" "$old_ver" "$new_ver"
+    echo "=========================================="
+    printf " %s | %d " "$(basename -- "$shown_target")" "$total"
+    printf "${C_GREEN}%s${C_RESET}" "$(printf '%*s' "$plus" '' | tr ' ' '+')"
+    printf "${C_RED}%s${C_RESET}\n" "$(printf '%*s' "$minus" '' | tr ' ' '-')"
+    printf " 1 file changed, ${C_GREEN}%d %s(+)${C_RESET}, ${C_RED}%d %s(-)${C_RESET}\n" \
+        "$ins" "$ins_word" "$del" "$del_word"
+    echo "------------------------------------------"
+    printf "  %-10s %d -> %d  (%+d)\n" "Lines:" "$old_lines" "$new_lines" "$((new_lines - old_lines))"
+    printf "    ${C_GREEN}%-9s${C_RESET} %d\n" "added"   "$DS_ADDED"
+    printf "    ${C_YELLOW}%-9s${C_RESET} %d\n" "changed" "$DS_CHANGED"
+    printf "    ${C_RED}%-9s${C_RESET} %d\n"   "removed" "$DS_REMOVED"
+    printf "  %-10s %d\n" "Hunks:" "$DS_HUNKS"
+    printf "  %-10s %d -> %d  (%+d)\n" "Bytes:" "$old_size" "$new_size" "$((new_size - old_size))"
+    printf "    ${C_GREEN}%-9s${C_RESET} %d B\n" "added"   "$DS_BYTES_ADDED"
+    printf "    ${C_RED}%-9s${C_RESET} %d B\n"   "removed" "$DS_BYTES_REMOVED"
+    printf "  %-10s %s -> %s\n" "SHA-256:" "$old_sha" "$new_sha"
+    echo "  Old version kept as: $old_copy"
+    echo "=========================================="
+
+    # --- Optional: full diff (only on a real terminal) ---------------------
+    if [ -t 0 ] && [ -t 1 ] && tui_confirm "Show the full diff?" "n"; then
+        local pager="less -R" dcolor=(--color=always)
+        if ! command -v less &>/dev/null; then pager="more"; dcolor=(); fi
+        diff "${dcolor[@]}" /dev/null /dev/null &>/dev/null || dcolor=()
+        diff -u "${dcolor[@]}" "$old_copy" "$tmp" | $pager
+    fi
+
+    echo ">> Update finished."
+    if [ "$mode" = "menu" ]; then
+        if tui_confirm "Restart the script now to use v$new_ver?" "y"; then
+            exec bash "$SCRIPT_PATH" -s
+        fi
+    else
+        echo ">> Start the script again to use the new version."
+    fi
+    return 0
+}
+
+# mode: "menu" (TUI: pauses at the end, offers a restart) or "cli" (-S)
+update_script() {
+    local mode="${1:-cli}"
+    echo "=========================================="
+    echo "   SCRIPT UPDATE"
+    echo "=========================================="
+    local rc=0 tmp_new=""
+    if ! command -v curl &>/dev/null; then
+        echo ">> ERROR: curl is required for the update but not installed."
+        rc=1
+    elif ! tmp_new=$(mktemp); then
+        echo ">> ERROR: could not create a temporary file."
+        rc=1
+    else
+        _update_script_run "$mode" "$tmp_new" || rc=$?
+        rm -f -- "$tmp_new"
+    fi
+    if [ "$mode" = "menu" ]; then
+        read -rp "  Press Enter to return to the menu..." _
+    fi
+    return $rc
+}
+
+# ==========================================
 # Help
 # ==========================================
 show_help() {
@@ -3033,8 +3722,8 @@ USAGE:  $S [FLAGS]    (flags can be combined)
          No data transfer, no snapshot created
 
 ── BACKGROUND / ATTACH ─────────────────────────────────────
-  Every backup start (-r/-f/-e/-n/-x/-d), unlock (-u), and force-unlock
-  (-U) automatically runs in the background (a plain tmux session) --
+  Every backup start (-r/-f/-e/-n/-x/-d), unlock (-u), force-unlock
+  (-U), and restore (-R) automatically runs in the background (a plain tmux session) --
   survives logout and connection loss, whether triggered manually or by
   the auto-backup timer. Requires root and tmux (installed automatically
   if needed).
@@ -3044,11 +3733,30 @@ USAGE:  $S [FLAGS]    (flags can be combined)
   - Detach:  Ctrl+B, then D  -- the task keeps running in the background
   - X (in the TUI menu)  Actually cancel the running task
          Sends SIGTERM to the worker process; for a backup, the shutdown
-         trap unlocks the repos cleanly before it exits.
+         trap unlocks the repos cleanly before it exits. A running
+         restore is stopped the same way (files already restored stay).
 
 ── SNAPSHOT LISTING ───────────────────────────────────────
   -l   Snapshots for this host
   -L   Snapshots for ALL hosts
+
+── RESTORE ────────────────────────────────────────────────
+  -R   Restore a folder or a single file from a snapshot (guided)
+         1) choose the repository (main or any copy repo)
+         2) choose the host (latest snapshot of each host)
+         3) browse the backup and pick a folder (or a single file)
+         4) browse this computer and pick the target folder
+            (T = type a path that does not exist yet)
+         5) check the summary: Enter / y = start, n = back to the menu
+         The CONTENT of the chosen backup folder is restored directly
+         into the target folder. Example: backup folder /etc/nginx with
+         target /etc/nginx restores to the original place; with target
+         /ziel/etc/nginx the same files land in /ziel/etc/nginx.
+         If the target folder is not empty you get a warning with its
+         content (ls -lAh) and the question defaults to "no", because
+         existing files with the same name are overwritten.
+         Runs in the background (tmux) like a backup.
+         Also available in the TUI menu: R
 
 ── MAINTENANCE ────────────────────────────────────────────
   -u   Unlock repositories (runs in the background, like a backup)
@@ -3082,6 +3790,8 @@ USAGE:  $S [FLAGS]    (flags can be combined)
   $S -l            List snapshots for this host
   $S -u            After a crash: unlock repos
   $S -U            Emergency: force-unlock a repo
+  sudo $S -R       Guided restore of a folder/file from a snapshot
+  sudo $S -S       Update this script from GitHub
   sudo $S -s       TUI menu for setup & management
   sudo $S -A       Attach to a running task (cron or manual)
 
@@ -3121,6 +3831,21 @@ USAGE:  $S [FLAGS]    (flags can be combined)
     itself from hanging for hours while waiting on the very
     lock it's supposed to remove.
 
+── SCRIPT UPDATE ──────────────────────────────────────────
+  -S   Update this script from GitHub (replaces the file in place)
+         Downloads the newest BackupScriptRestic.sh, checks that it is
+         a valid bash script (syntax check) and replaces the running
+         copy. The old one is kept next to it as <script>.bak. If a
+         separate installed copy exists (/usr/local/bin/restic-backup)
+         it is updated too.
+         Afterwards a git-style summary is shown: version change,
+         lines added / changed / removed, bytes added / removed,
+         hunks and checksums, plus an optional full diff.
+         If the online version is OLDER than the local one, you are
+         asked first (default: no), so a newer local script is never
+         overwritten by accident.
+         Also available in the TUI menu: S
+
 ── CONFIGURATION FILE ─────────────────────────────────────
   Path:          $CFG
   Permissions:   600 (root-readable only, passwords protected)
@@ -3146,6 +3871,7 @@ HELPEOF
 RUN_BACKUP=false
 RUN_UNLOCK=false
 RUN_FORCE_UNLOCK=false
+RUN_RESTORE=false
 SHOW_SETTINGS=false
 INIT_REPO=false
 INTERNAL_WORKER=false
@@ -3157,8 +3883,9 @@ fi
 
 # getopts string: 'i' for install, 'I' for init, 'b' kept for compatibility
 # (background is now always on), 'A' for attach, 'U' for force-unlock,
-# 'C' for cleanup, 'Z' internal worker marker (undocumented)
-while getopts "hsfexrdnuIiLlbAUCZ" opt; do
+# 'C' for cleanup, 'R' for restore, 'S' for script self-update,
+# 'Z' internal worker marker (undocumented)
+while getopts "hsfexrdnuIiLlbAUCZRS" opt; do
     case $opt in
         h) show_help ;;
         s) SHOW_SETTINGS=true ;;
@@ -3174,6 +3901,8 @@ while getopts "hsfexrdnuIiLlbAUCZ" opt; do
         A) attach_daemon; exit 0 ;;
         u) RUN_UNLOCK=true ;;
         U) RUN_FORCE_UNLOCK=true ;;
+        R) RUN_RESTORE=true ;;
+        S) update_script "cli"; exit $? ;;
         C) run_manual_cleanup; exit 0 ;;
         l) run_action_all_repos "snapshots";     exit 0 ;;
         L) run_action_all_repos "snapshots_all"; exit 0 ;;
@@ -3212,6 +3941,17 @@ if $RUN_FORCE_UNLOCK; then
     require_jq
     migrate_env_to_json
     force_unlock_repo
+    exit 0
+fi
+
+# Restore: without -Z this is the guided TUI (which then starts the worker
+# in tmux with "-R -Z"); with -Z we ARE that worker and run the restore.
+if $RUN_RESTORE && ! $INTERNAL_WORKER; then
+    menu_restore
+    exit $?
+fi
+if $RUN_RESTORE; then
+    run_restore
     exit 0
 fi
 
