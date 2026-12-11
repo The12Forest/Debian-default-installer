@@ -17,6 +17,14 @@
 #     ASK the user questions instead of guessing.
 #  5. ALWAYS increment SCRIPT_VERSION (below) when you change this script.
 #     The self-update (-S) compares versions and warns on a downgrade.
+#  6. Do NOT push to main directly. Deliver every change as a pull request
+#     to https://github.com/The12Forest/Debian-default-installer (file
+#     BackupScriptRestic.sh, base branch: main). Put the new SCRIPT_VERSION
+#     and a short summary of what changed and why into the PR title and
+#     description. Merging the PR publishes the update, because the
+#     self-update (-S) downloads from main. If you cannot create a pull
+#     request yourself, say so and hand over the finished change (diff or
+#     full file) instead.
 # =============================================================================
 export HOME="${HOME:-/root}"
 
