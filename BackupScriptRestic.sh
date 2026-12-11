@@ -1,4 +1,23 @@
 #!/bin/bash
+# =============================================================================
+# NOTE FOR AI ASSISTANTS -- read this before you change anything in this script
+# =============================================================================
+#  1. Do NOT reinvent the wheel. This script already has helpers for almost
+#     everything (tui_input, tui_confirm, config_set, config_set_arg, jq_bool,
+#     get_hostname, load_repo_context, cleanup_repo_context, run_restic,
+#     launch_and_attach, notify_error, require_jq, ...). Search the script
+#     first, reuse what exists and follow the existing style and patterns.
+#  2. Change only what is needed for the task. No refactoring, renaming,
+#     reformatting or "cleanup" of unrelated code; existing behaviour and
+#     flags must keep working.
+#  3. Adding a dependency (package/tool) is allowed, but ONLY if it is really
+#     needed. If you add one, handle it like the existing require_* functions
+#     and list it in the help text under REQUIREMENTS.
+#  4. If anything is unclear, or there are several reasonable ways to do it,
+#     ASK the user questions instead of guessing.
+#  5. ALWAYS increment SCRIPT_VERSION (below) when you change this script.
+#     The self-update (-S) compares versions and warns on a downgrade.
+# =============================================================================
 export HOME="${HOME:-/root}"
 
 # =============================================================================
@@ -9,7 +28,12 @@ export HOME="${HOME:-/root}"
 
 # Single place for the version number -- referenced everywhere (title, help,
 # etc.) from here so it only needs to be maintained in one spot.
-SCRIPT_VERSION="4.2"
+SCRIPT_VERSION="4.3"
+
+# Where the self-update (-S / TUI menu: S) downloads the newest version of
+# this script from. Can be overridden for testing, e.g.:
+#   RESTIC_BACKUP_UPDATE_URL=file:///path/to/script.sh
+SCRIPT_UPDATE_URL="${RESTIC_BACKUP_UPDATE_URL:-https://raw.githubusercontent.com/The12Forest/Debian-default-installer/refs/heads/main/BackupScriptRestic.sh}"
 
 SCRIPT_PATH="$(realpath "$0")"
 # Portable by default: config next to the script. The installed copy at
@@ -3444,10 +3468,8 @@ install_script() {
 # Downloads the newest script, validates it, replaces the running copy (and
 # the installed /usr/local/bin copy if that is a separate file) and prints a
 # git-style summary of what changed.
-# For testing, the source can be overridden:
-#   RESTIC_BACKUP_UPDATE_URL=file:///path/to/script.sh
+# The download source is SCRIPT_UPDATE_URL (defined at the top of the script).
 # ==========================================
-SCRIPT_UPDATE_URL="${RESTIC_BACKUP_UPDATE_URL:-https://raw.githubusercontent.com/The12Forest/Debian-default-installer/refs/heads/main/BackupScriptRestic.sh}"
 SCRIPT_INSTALLED_COPY="/usr/local/bin/restic-backup"
 
 DS_ADDED=0; DS_CHANGED=0; DS_REMOVED=0; DS_HUNKS=0
