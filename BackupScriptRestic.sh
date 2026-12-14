@@ -39,7 +39,7 @@ export HOME="${HOME:-/root}"
 
 # Single place for the version number -- referenced everywhere (title, help,
 # etc.) from here so it only needs to be maintained in one spot.
-SCRIPT_VERSION="4.6"
+SCRIPT_VERSION="4.7"
 
 # Where the self-update (-S / TUI menu: S) downloads the newest version of
 # this script from. Can be overridden for testing, e.g.:
@@ -749,6 +749,79 @@ record_lock_detected() {
 }
 
 # ==========================================
+# Last successful backup per repository
+# Stored inside the repo object in the config (.main / .copies[i]), so the
+# record moves with the repo when other copy repos get deleted.
+# ==========================================
+# record_backup_result <jq_path> <true|false>
+record_backup_result() {
+    local jq_path="$1" ok="$2"
+    [ -n "$DRY_RUN_FLAG" ] && return 0   # a dry run is not a backup
+    if [ "$ok" = "true" ]; then
+        config_set_arg "${jq_path}.last_success = \$val" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    fi
+    config_set "${jq_path}.last_run_ok = ${ok}"
+}
+
+# Epoch of the last time the systemd timer fired, 0 if unknown
+last_timer_trigger_epoch() {
+    local raw ts=0
+    raw=$(LC_ALL=C systemctl show -p LastTriggerUSec --value "$TIMER_NAME" 2>/dev/null)
+    if [ -n "$raw" ] && [ "$raw" != "n/a" ] && [ "$raw" != "0" ]; then
+        ts=$(date -d "$raw" +%s 2>/dev/null || echo 0)
+    fi
+    printf '%s' "$ts"
+}
+
+# format_age <seconds> -> "5 min ago" / "11 h ago" / "10 d ago"
+format_age() {
+    local s="$1"
+    [ "$s" -lt 0 ] && s=0
+    if   [ "$s" -lt 3600 ];  then echo "$((s / 60)) min ago"
+    elif [ "$s" -lt 86400 ]; then echo "$((s / 3600)) h ago"
+    else echo "$((s / 86400)) d ago"; fi
+}
+
+# print_repo_status <jq_path> <label> <enabled> <trigger_epoch>
+# Green: last run succeeded AND the last success is not older than the last
+# timer trigger. Red otherwise. Disabled repos are dimmed.
+print_repo_status() {
+    local jq_path="$1" label="$2" enabled="$3" trigger="$4"
+    local last run_ok ts=0 text color="$C_RED" suffix=""
+
+    last=$(jq -r "${jq_path}.last_success // \"\"" "$CONFIG_FILE" 2>/dev/null)
+    run_ok=$(jq_bool "${jq_path}.last_run_ok" "$CONFIG_FILE")
+    [ -n "$last" ] && ts=$(date -d "$last" +%s 2>/dev/null || echo 0)
+
+    if [ "$ts" -gt 0 ]; then
+        text="$(date -d "@$ts" '+%Y-%m-%d %H:%M')   ($(format_age $(( $(date +%s) - ts ))))"
+        [ "$run_ok" = "true" ] && [ "$ts" -ge "$trigger" ] && color="$C_GREEN"
+    else
+        text="no record yet"
+    fi
+
+    if [ "$enabled" != "true" ]; then
+        color="$C_DIM"; suffix="  (disabled)"
+    fi
+
+    printf "    %-18s ${color}%s${C_RESET}%s\n" "$label" "$text" "$suffix"
+}
+
+show_last_backups() {
+    local trigger; trigger=$(last_timer_trigger_epoch)
+    echo ""
+    printf "  ${C_BOLD}%s${C_RESET}\n" "Last successful backup:"
+    print_repo_status ".main" "Main repo" "true" "$trigger"
+
+    local i count; count=$(jq '.copies | length' "$CONFIG_FILE" 2>/dev/null || echo 0)
+    for ((i = 0; i < count; i++)); do
+        print_repo_status ".copies[$i]" \
+            "$(jq -r ".copies[$i].name // \"Copy #$((i+1))\"" "$CONFIG_FILE")" \
+            "$(jq_bool ".copies[$i].enabled" "$CONFIG_FILE")" "$trigger"
+    done
+}
+
+# ==========================================
 # Load repo context
 # Sets: REPO_URL, REPO_PW_FILE, REPO_OPTS
 # SFTP connections: economy=2 / standard=8 / full-resources=16
@@ -967,6 +1040,10 @@ run_backup() {
         "${RESTIC_SPEED_OPTS[@]}" \
         "${DRY_RUN_ARGS[@]}" || backup_ok=false
 
+    # At this point backup_ok only reflects the main backup itself
+    local main_ok="$backup_ok"
+    record_backup_result ".main" "$main_ok"
+
     run_restic "forget main" $NICE_PREFIX restic \
         "${RESTIC_EXTRA_OPTS[@]}" \
         "${REPO_OPTS[@]}" \
@@ -1002,6 +1079,7 @@ run_backup() {
 
             if ! load_repo_context "$i"; then
                 echo ">> -> ERROR loading '$c_name', skipping."
+                record_backup_result ".copies[$i]" false
                 continue
             fi
 
@@ -1019,6 +1097,7 @@ run_backup() {
             local copy_type; copy_type=$(jq -r ".copies[$i].type // \"\"" "$CONFIG_FILE")
             local COPY_REPO_OPTS=("${REPO_OPTS[@]}")
             local COPY_FROM_OPTS=()
+            local copy_ok=false
             local copy_ssh_tmp=""
 
             if [ "$MAIN_TYPE" = "sftp" ]; then
@@ -1064,7 +1143,10 @@ run_backup() {
                 -r "$REPO_URL" \
                 --password-file "$REPO_PW_FILE" \
                 "${COPY_FROM_OPTS[@]}" \
-                copy --from-repo "$MAIN_URL" --from-password-file "$MAIN_PW_FILE" || backup_ok=false
+                copy --from-repo "$MAIN_URL" --from-password-file "$MAIN_PW_FILE" \
+                && copy_ok="$main_ok" || { copy_ok=false; backup_ok=false; }
+            # A copy only counts if the main backup of this run worked too
+            record_backup_result ".copies[$i]" "$copy_ok"
 
             run_restic "forget $c_name" $NICE_PREFIX restic \
                 "${REPO_OPTS[@]}" \
@@ -3335,6 +3417,7 @@ menu_settings() {
         printf "  ${C_BOLD}%-14s${C_RESET} %s\n"  "Copy repos:"  "$copy_str"
         printf "  ${C_BOLD}%-14s${C_RESET} %b\n"  "Ntfy:"        "$ntfy_str"
         printf "  ${C_BOLD}%-14s${C_RESET} %b\n"  "Auto-backup:" "$tmr_str"
+        show_last_backups
 
         printf "${C_DIM}──────────────────────────────────────────${C_RESET}\n"
 
@@ -3595,8 +3678,7 @@ _update_script_run() {
     if [ "$old_ver" != "?" ] && [ "$new_ver" != "$old_ver" ] \
        && [ "$(printf '%s\n%s\n' "$old_ver" "$new_ver" | sort -V | head -n 1)" = "$new_ver" ]; then
         printf "${C_YELLOW}  WARNING: the online version (v%s) is OLDER than this script (v%s).${C_RESET}\n" "$new_ver" "$old_ver"
-        echo "  Installing it would remove newer features. (Did you push your latest"
-        echo "  version to GitHub?)"
+        echo "  Installing it would remove newer features."
         if [ ! -t 0 ] || ! tui_confirm "Install the older version anyway?" "n"; then
             echo "  Update cancelled. Nothing was changed."
             return 1
@@ -3824,7 +3906,7 @@ USAGE:  $S [FLAGS]    (flags can be combined)
   $S -u            After a crash: unlock repos
   $S -U            Emergency: force-unlock a repo
   sudo $S -R       Guided restore of a folder/file from a snapshot
-  sudo $S -S       Update this script from GitHub
+  sudo $S -S       Update this script
   sudo $S -s       TUI menu for setup & management
   sudo $S -A       Attach to a running task (cron or manual)
 
@@ -3865,7 +3947,7 @@ USAGE:  $S [FLAGS]    (flags can be combined)
     lock it's supposed to remove.
 
 ── SCRIPT UPDATE ──────────────────────────────────────────
-  -S   Update this script from GitHub (replaces the file in place)
+  -S   Update this script (replaces the file in place)
          Downloads the newest BackupScriptRestic.sh, checks that it is
          a valid bash script (syntax check) and replaces the running
          copy. The old one is kept next to it as <script>.bak. If a
@@ -3878,6 +3960,11 @@ USAGE:  $S [FLAGS]    (flags can be combined)
          asked first (default: no), so a newer local script is never
          overwritten by accident.
          Also available in the TUI menu: S
+
+── LAST SUCCESSFUL BACKUP (TUI) ───────────────────────────
+  The settings menu lists every repo with its last successful backup.
+  Green: the last run succeeded and is not older than the last timer
+  trigger. Red: otherwise, or no record yet. Dry runs are not recorded.
 
 ── CONFIGURATION FILE ─────────────────────────────────────
   Path:          $CFG
