@@ -39,12 +39,14 @@ export HOME="${HOME:-/root}"
 
 # Single place for the version number -- referenced everywhere (title, help,
 # etc.) from here so it only needs to be maintained in one spot.
-SCRIPT_VERSION="4.7"
+SCRIPT_VERSION="4.8"
 
 # Where the self-update (-S / TUI menu: S) downloads the newest version of
 # this script from. Can be overridden for testing, e.g.:
 #   RESTIC_BACKUP_UPDATE_URL=file:///path/to/script.sh
-SCRIPT_UPDATE_URL="${RESTIC_BACKUP_UPDATE_URL:-https://raw.githubusercontent.com/The12Forest/Debian-default-installer/refs/heads/main/BackupScriptRestic.sh}"
+# Order: environment variable, then the URL from the global settings
+# (.update_url in the config), then this default.
+SCRIPT_UPDATE_URL="https://raw.githubusercontent.com/The12Forest/Debian-default-installer/refs/heads/main/BackupScriptRestic.sh"
 
 SCRIPT_PATH="$(realpath "$0")"
 # Portable by default: config next to the script. The installed copy at
@@ -297,6 +299,15 @@ build_exclude_args() {
             RESTIC_EXCLUDE_ARGS+=("--exclude=$path")
         done
     fi
+}
+
+# URL the self-update downloads from
+effective_update_url() {
+    local url="${RESTIC_BACKUP_UPDATE_URL:-}"
+    if [ -z "$url" ] && [ -f "$CONFIG_FILE" ]; then
+        url=$(jq -r '.update_url // ""' "$CONFIG_FILE" 2>/dev/null)
+    fi
+    printf '%s' "${url:-$SCRIPT_UPDATE_URL}"
 }
 
 # ==========================================
@@ -804,16 +815,23 @@ print_repo_status() {
         color="$C_DIM"; suffix="  (disabled)"
     fi
 
-    printf "    %-18s ${color}%s${C_RESET}%s\n" "$label" "$text" "$suffix"
+    printf "    %-*s  ${color}%s${C_RESET}%s\n" "${NAME_WIDTH:-9}" "$label" "$text" "$suffix"
 }
 
 show_last_backups() {
     local trigger; trigger=$(last_timer_trigger_epoch)
     echo ""
     printf "  ${C_BOLD}%s${C_RESET}\n" "Last successful backup:"
-    print_repo_status ".main" "Main repo" "true" "$trigger"
-
     local i count; count=$(jq '.copies | length' "$CONFIG_FILE" 2>/dev/null || echo 0)
+
+    # Pad all names to the longest one so the status column lines up
+    local NAME_WIDTH=9 name   # 9 = length of "Main repo"
+    for ((i = 0; i < count; i++)); do
+        name=$(jq -r ".copies[$i].name // \"Copy #$((i+1))\"" "$CONFIG_FILE")
+        [ "${#name}" -gt "$NAME_WIDTH" ] && NAME_WIDTH=${#name}
+    done
+
+    print_repo_status ".main" "Main repo" "true" "$trigger"
     for ((i = 0; i < count; i++)); do
         print_repo_status ".copies[$i]" \
             "$(jq -r ".copies[$i].name // \"Copy #$((i+1))\"" "$CONFIG_FILE")" \
@@ -914,6 +932,149 @@ cleanup_repo_context() {
     REPO_PW_FILE=""
     REPO_OPTS=()
     REPO_URL=""
+}
+
+# ==========================================
+# Connection check for repositories
+# Used after the setup wizard, after adding a copy repo and from the menu (V).
+# A failed check never blocks anything: you can retry, fix the values right
+# there, or skip the check for that repo.
+# ==========================================
+# test_repo_connection <main|index>
+# Returns 0 if the repo is reachable and the password is accepted.
+# Sets TEST_ERR (last error lines) and TEST_KIND:
+#   password | auth | notfound | config | other
+TEST_ERR=""
+TEST_KIND=""
+test_repo_connection() {
+    local idx="$1" out="" rc=0
+    TEST_ERR=""; TEST_KIND="other"
+
+    if ! command -v restic &>/dev/null; then
+        TEST_ERR="restic is not installed."; return 1
+    fi
+    if ! load_repo_context "$idx"; then
+        cleanup_repo_context
+        TEST_ERR="Settings are incomplete: unknown/missing storage type, or a required tool could not be installed."
+        TEST_KIND="config"; return 1
+    fi
+
+    local -a tcmd=()
+    command -v timeout &>/dev/null && tcmd=(timeout 90)
+    out=$("${tcmd[@]}" restic "${REPO_OPTS[@]}" -r "$REPO_URL" \
+            --password-file "$REPO_PW_FILE" cat config 2>&1) || rc=$?
+    cleanup_repo_context
+    [ "$rc" -eq 0 ] && return 0
+
+    TEST_ERR=$(printf '%s\n' "$out" | grep -v '^[[:space:]]*$' | tail -n 3)
+    if [ "$rc" -eq 124 ]; then
+        TEST_ERR="Timed out after 90 s -- server not reachable?"
+    elif grep -qiE 'wrong password|no key found' <<<"$out"; then
+        TEST_KIND="password"
+    elif grep -qiE 'permission denied|unauthori[sz]ed|authentication|access denied|forbidden|401|403' <<<"$out"; then
+        TEST_KIND="auth"
+    elif grep -qiE 'is there a repository|repository does not exist|unable to open config file|no such file or directory|does not exist' <<<"$out"; then
+        TEST_KIND="notfound"
+    fi
+    return 1
+}
+
+# Creates a new repository for the given repo. Result text in TEST_ERR.
+create_repo_now() {
+    local idx="$1" out="" rc=0
+    TEST_ERR=""
+    load_repo_context "$idx" || { cleanup_repo_context; TEST_ERR="Settings are incomplete."; return 1; }
+    out=$(restic "${REPO_OPTS[@]}" -r "$REPO_URL" --password-file "$REPO_PW_FILE" init 2>&1) || rc=$?
+    cleanup_repo_context
+    [ "$rc" -ne 0 ] && TEST_ERR=$(printf '%s\n' "$out" | grep -v '^[[:space:]]*$' | tail -n 3)
+    return "$rc"
+}
+
+# verify_repo_interactive <main|index> <label> <jq_path>
+# Returns 0 = OK (or repo created), 1 = skipped / not fixed.
+verify_repo_interactive() {
+    local idx="$1" label="$2" jq_path="$3"
+    while true; do
+        echo ">> Testing '$label' ..."
+        if test_repo_connection "$idx"; then
+            printf "${C_GREEN}   OK: connected, password accepted.${C_RESET}\n"
+            return 0
+        fi
+
+        printf "${C_RED}   FAILED:${C_RESET}\n"
+        printf '%s\n' "$TEST_ERR" | sed 's/^/     /'
+        case "$TEST_KIND" in
+            password) printf "${C_YELLOW}   -> The repository rejected the restic password.${C_RESET}\n" ;;
+            auth)     printf "${C_YELLOW}   -> Login failed: check user / SSH password / credentials.${C_RESET}\n" ;;
+            notfound) printf "${C_YELLOW}   -> No repository found at this location (wrong path/URL, or it does not exist yet).${C_RESET}\n" ;;
+        esac
+
+        if [ "$TEST_KIND" = "notfound" ]; then
+            echo "   If you expected an existing repository, answer n and fix the path."
+            if tui_confirm "Create a new repository here?" "y"; then
+                if create_repo_now "$idx"; then
+                    printf "${C_GREEN}   OK: new repository created.${C_RESET}\n"
+                    return 0
+                fi
+                printf "${C_RED}   Creating the repository failed:${C_RESET}\n"
+                printf '%s\n' "$TEST_ERR" | sed 's/^/     /'
+            fi
+        fi
+
+        echo ""
+        echo "   R) Retry"
+        echo "   P) Change the restic password"
+        echo "   E) Edit the settings of this repository (type, host, path, keys ...)"
+        echo "   S) Skip the check for this repository"
+        local fchoice
+        read -rp "   Choice: " fchoice
+        case "$fchoice" in
+            [Rr]) : ;;
+            [Pp])
+                printf "  ${C_YELLOW}   Only fixes the entry in this script -- it does not change the password of an existing repository.${C_RESET}\n"
+                tui_input "Restic password" "" "Password of the repository (empty = no change)" "true"
+                [ -n "$TUI_RESULT" ] && config_set_arg "${jq_path}.password = \$val" "$TUI_RESULT"
+                ;;
+            [Ee]) edit_repo_config "$jq_path" "$label" ;;
+            [Ss]) echo "   >> Skipped."; return 1 ;;
+            *)    : ;;
+        esac
+    done
+}
+
+# Test the main repo and all enabled copy repos
+verify_all_repos() {
+    require_jq
+    if ! command -v restic &>/dev/null; then
+        echo ">> restic is not installed -- cannot test the connections."
+        return 1
+    fi
+
+    echo ""
+    echo "=========================================="
+    echo "   CONNECTION CHECK"
+    echo "=========================================="
+    local bad=0
+    verify_repo_interactive "main" "Main repository" ".main" || bad=$((bad + 1))
+
+    local i c_name copy_count
+    copy_count=$(jq '.copies | length' "$CONFIG_FILE" 2>/dev/null || echo 0)
+    for ((i = 0; i < copy_count; i++)); do
+        c_name=$(jq -r ".copies[$i].name // \"Copy #$((i+1))\"" "$CONFIG_FILE")
+        if [ "$(jq_bool ".copies[$i].enabled" "$CONFIG_FILE")" != "true" ]; then
+            echo ">> Skipping '$c_name' (disabled)"
+            continue
+        fi
+        verify_repo_interactive "$i" "$c_name" ".copies[$i]" || bad=$((bad + 1))
+    done
+
+    echo "------------------------------------------"
+    if [ "$bad" -eq 0 ]; then
+        printf "${C_GREEN}>> All repositories are reachable.${C_RESET}\n"
+    else
+        printf "${C_YELLOW}>> %d repository check(s) skipped or still failing.${C_RESET}\n" "$bad"
+        echo ">> Fix later via the menu: V (verify) or 5 (edit configuration)."
+    fi
 }
 
 # ==========================================
@@ -1406,8 +1567,13 @@ wizard_repo_input() {
     echo "   b2    = Backblaze B2 object storage"
     echo "   rest  = Restic REST server (self-hosted)"
     echo "   local = Local path / mounted drive (USB, NFS, etc.)"
-    tui_input "Storage type" "${cur_type:-$default_type}" ""
-    local r_type="$TUI_RESULT"
+    local r_type
+    while true; do
+        tui_input "Storage type" "${cur_type:-$default_type}" ""
+        r_type="${TUI_RESULT,,}"; r_type="${r_type//[[:space:]]/}"
+        case "$r_type" in sftp|s3|b2|rest|local) break ;; esac
+        echo "   >> '$TUI_RESULT' is not a valid storage type. Please enter one of: sftp, s3, b2, rest, local."
+    done
     local json="{}"
 
     case "$r_type" in
@@ -1625,7 +1791,11 @@ do_setup_wizard() {
     local existing_copies="[]"
     [ -f "$CONFIG_FILE" ] && existing_copies=$(jq '.copies // []' "$CONFIG_FILE")
 
+    local existing_url=""
+    [ -f "$CONFIG_FILE" ] && existing_url=$(jq -r '.update_url // ""' "$CONFIG_FILE")
+
     jq -n \
+      --arg uurl  "$existing_url" \
       --arg h     "$r_host" \
       --arg comp  "$r_comp" \
       --arg retry "$r_retry" \
@@ -1638,24 +1808,18 @@ do_setup_wizard() {
       '{host:$h, compression:$comp, retry_lock:$retry, unlock_retry_lock:$uretry, cache_dir:$cache,
         purge_cache_after_backup:$purge,
         lock_state:{last_seen:"", last_unlock_attempt:""},
-        notifications:{ntfy:$ntfy}, main:$main, copies:$copies}' \
+        notifications:{ntfy:$ntfy}, main:$main, copies:$copies}
+       + (if $uurl != "" then {update_url:$uurl} else {} end)' \
       > "$CONFIG_FILE"
     chmod 600 "$CONFIG_FILE"
 
     echo ""
     echo ">> Configuration saved: $CONFIG_FILE"
-    echo ">> Initializing repository..."
-    load_restic_extra_opts
-    if load_repo_context "main"; then
-        if restic "${RESTIC_EXTRA_OPTS[@]}" "${REPO_OPTS[@]}" -r "$REPO_URL" --password-file "$REPO_PW_FILE" init 2>/dev/null; then
-            echo ">> Repository initialized."
-        else
-            echo ">> Note: repo already exists, or the connection failed."
-            echo ">> Check snapshots with: sudo $0 -l"
-        fi
-        cleanup_repo_context
+    echo ""
+    if tui_confirm "Test the connection to all repositories now?" "y"; then
+        verify_all_repos
+        [[ -t 0 ]] && read -rp "Press Enter to continue..."
     fi
-    sleep 2
 }
 
 # ==========================================
@@ -1690,19 +1854,11 @@ add_copy_repo_wizard() {
 
     echo ""
     echo ">> Copy repository '$r_name' added."
-    echo ">> Initializing repository..."
-    load_restic_extra_opts
+    echo ""
     local new_idx; new_idx=$(jq '.copies | length' "$CONFIG_FILE")
     new_idx=$((new_idx - 1))
-    if load_repo_context "$new_idx"; then
-        if restic "${RESTIC_EXTRA_OPTS[@]}" "${REPO_OPTS[@]}" -r "$REPO_URL" --password-file "$REPO_PW_FILE" init 2>/dev/null; then
-            echo ">> Repository initialized."
-        else
-            echo ">> Note: repo already exists, or the connection failed."
-        fi
-        cleanup_repo_context
-    fi
-    sleep 2
+    verify_repo_interactive "$new_idx" "$r_name" ".copies[$new_idx]" || true
+    [[ -t 0 ]] && read -rp "Press Enter to continue..."
 }
 
 # ==========================================
@@ -2159,6 +2315,11 @@ edit_global_settings() {
             echo " 20) Send test message"
         fi
         echo "------------------------------------------"
+        echo " 21) Update URL (script self-update):"
+        echo "     $(effective_update_url)"
+        [ -n "${RESTIC_BACKUP_UPDATE_URL:-}" ] && \
+            echo "     (currently overridden by RESTIC_BACKUP_UPDATE_URL)"
+        echo "------------------------------------------"
         echo "  0) Back"
         echo "=========================================="
         read -rp "  Choice: " gchoice
@@ -2193,6 +2354,18 @@ edit_global_settings() {
             20) if [ "$ntfy_en" = "true" ]; then
                    ntfy_send_test
                fi ;;
+            21) local cur_url; cur_url=$(jq -r '.update_url // ""' "$CONFIG_FILE")
+                tui_input "Update URL" "${cur_url:-$SCRIPT_UPDATE_URL}" \
+                    "Raw URL of the script (runs as root, use trusted sources only). 'default' = reset"
+                if [ "$TUI_RESULT" = "default" ] || [ "$TUI_RESULT" = "$SCRIPT_UPDATE_URL" ]; then
+                    config_set 'del(.update_url)'
+                    echo "  >> Using the default update URL."
+                elif [[ "$TUI_RESULT" =~ ^(https?|file)://[^[:space:]]+$ ]]; then
+                    config_set_arg '.update_url = $val' "$TUI_RESULT"
+                    echo "  >> Saved."
+                else
+                    echo "  >> Invalid URL (http://, https:// or file://). No change."
+                fi; sleep 1 ;;
             7) tui_input "Auto-unlock after (hours)" "$r_stale" \
                     "Whole number, e.g. 2. Smaller = more aggressive, larger = more cautious."
                 if [[ "$TUI_RESULT" =~ ^[0-9]+$ ]]; then
@@ -3434,6 +3607,7 @@ menu_settings() {
         printf "  ${C_BOLD}3)${C_RESET}  Unlock repositories\n"
         printf "  ${C_BOLD}F)${C_RESET}  Repository force-unlock\n"
         printf "  ${C_BOLD}4)${C_RESET}  Check repository init\n"
+        printf "  ${C_BOLD}V)${C_RESET}  Verify repository connections\n"
         printf "  ${C_BOLD}C)${C_RESET}  Cleanup / prune\n"
         printf "  ${C_BOLD}U)${C_RESET}  Update restic\n"
         printf "  ${C_BOLD}S)${C_RESET}  Update this script\n"
@@ -3471,6 +3645,7 @@ menu_settings() {
             3)    menu_action_unlock ;;
             [Ff]) menu_action_force_unlock ;;
             4)    run_action_all_repos "init" ;;
+            [Vv]) verify_all_repos; [[ -t 0 ]] && read -rp "Press Enter to continue..." ;;
             [Cc]) run_manual_cleanup ;;
             [Uu]) update_restic ;;
             [Ss]) update_script "menu" ;;
@@ -3562,7 +3737,7 @@ install_script() {
 # Downloads the newest script, validates it, replaces the running copy (and
 # the installed /usr/local/bin copy if that is a separate file) and prints a
 # git-style summary of what changed.
-# The download source is SCRIPT_UPDATE_URL (defined at the top of the script).
+# The download source comes from effective_update_url().
 # ==========================================
 SCRIPT_INSTALLED_COPY="/usr/local/bin/restic-backup"
 
@@ -3618,10 +3793,11 @@ _diff_stats() {
 
 _update_script_run() {
     local mode="$1" tmp="$2"
-    local url="$SCRIPT_UPDATE_URL"
+    local url; url=$(effective_update_url)
+    local source_url="$url"
     case "$url" in http*) url="${url}?nocache=$(date +%s)" ;; esac
 
-    echo "  Source: $SCRIPT_UPDATE_URL"
+    echo "  Source: $source_url"
     echo "  Target: $SCRIPT_PATH"
     echo ""
     echo ">> Downloading the newest version..."
@@ -3965,6 +4141,18 @@ USAGE:  $S [FLAGS]    (flags can be combined)
   The settings menu lists every repo with its last successful backup.
   Green: the last run succeeded and is not older than the last timer
   trigger. Red: otherwise, or no record yet. Dry runs are not recorded.
+
+── CONNECTION CHECK ──────────────────────────────────────
+  After the setup wizard (and after adding a copy repo) the script tests
+  the connection and password of every repository. If something fails you
+  can retry, change the restic password, edit the repo settings or skip the
+  check for that repo -- no need to dig through the settings.
+  Invalid storage types are asked again. Run it any time: TUI -> V
+
+── UPDATE URL ─────────────────────────────────────────────
+  TUI -> Edit configuration -> Global settings -> 21)
+  Where -S downloads the script from. Enter 'default' to reset.
+  The variable RESTIC_BACKUP_UPDATE_URL takes precedence.
 
 ── CONFIGURATION FILE ─────────────────────────────────────
   Path:          $CFG
