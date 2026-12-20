@@ -24,10 +24,18 @@
 #     and pull request yourself. Put the new SCRIPT_VERSION and a short
 #     summary of what changed and why into the PR title and description.
 #     Merging the PR publishes the update, because the self-update (-S)
-#     downloads from main. If the MCP is not available or you cannot create
-#     a pull request, say so and hand over the finished change (diff or
-#     full file) instead.
+#     downloads from main.
+#     FALLBACK: if the MCP is not available or you cannot create a pull
+#     request, say so clearly and deliver the COMPLETE, finished script
+#     (the whole file, not just a diff) as a downloadable file/artifact
+#     instead, so it can be committed or merged by hand. Also state the new
+#     SCRIPT_VERSION and a short summary of what changed and why.
 #     Mcp is als MetaMCP teil zu finden
+#  7. This file is hosted at https://raw.githubusercontent.com/The12Forest/Debian-default-installer/refs/heads/main/BackupScriptRestic.sh
+#     if you did not recieve the files as an upload pull the content from here.
+#     NEVER rewrite the whole file just download it or use the uploaded file
+#     and change the things the user requested, then create a PR or as fallback
+#     publish it using an artefact.
 # =============================================================================
 export HOME="${HOME:-/root}"
 
@@ -39,7 +47,7 @@ export HOME="${HOME:-/root}"
 
 # Single place for the version number -- referenced everywhere (title, help,
 # etc.) from here so it only needs to be maintained in one spot.
-SCRIPT_VERSION="4.8"
+SCRIPT_VERSION="4.9"
 
 # Where the self-update (-S / TUI menu: S) downloads the newest version of
 # this script from. Can be overridden for testing, e.g.:
@@ -3153,6 +3161,67 @@ _restore_select() {
     local snap_id="${h_snap[$hidx]}" host_sel="${h_name[$hidx]}"
     local snap_time="${h_time[$hidx]%%.*}"; snap_time="${snap_time/T/ }"
 
+    # --- Snapshot (all snapshots of the selected host) ---
+    echo ">> Loading all snapshots of host '$host_sel' ..."
+    local snaps_json=""
+    rc=0
+    snaps_json=$(_restic_repo snapshots --host "$host_sel" --json 2>/dev/null) || rc=$?
+    local -a s_id=() s_time=() s_paths=() s_tags=()
+    local sn_id sn_time sn_paths sn_tags
+    if [ "$rc" -eq 0 ]; then
+        while IFS=$'\t' read -r sn_id sn_time sn_paths sn_tags; do
+            [ -z "$sn_id" ] && continue
+            s_id+=("$sn_id"); s_time+=("$sn_time"); s_paths+=("$sn_paths"); s_tags+=("$sn_tags")
+        done < <(jq -r 'sort_by(.time) | reverse | .[]
+            | [.id, .time, ((.paths // []) | join(",")), ((.tags // []) | join(","))]
+            | @tsv' <<<"$snaps_json" 2>/dev/null)
+    fi
+    local s_total=${#s_id[@]}
+    if [ "$s_total" -eq 0 ]; then
+        echo ">> No snapshots found for host '$host_sel'."
+        read -rp "   Press Enter to continue..."
+        return 1
+    fi
+
+    local s_page=0 s_per=20 schoice
+    local s_pages=$(( (s_total + s_per - 1) / s_per ))
+    while true; do
+        local s_start=$((s_page * s_per)) s_end=$(( (s_page + 1) * s_per ))
+        [ "$s_end" -gt "$s_total" ] && s_end=$s_total
+        clear
+        echo "=========================================="
+        echo "   SELECT SNAPSHOT (newest first)"
+        echo "=========================================="
+        echo "  Repository: $repo_label"
+        echo "  Host:       $host_sel"
+        echo "------------------------------------------"
+        for ((i = s_start; i < s_end; i++)); do
+            t="${s_time[$i]%%.*}"; t="${t/T/ }"
+            mark=""; [ "$i" -eq 0 ] && mark="  <- latest"
+            printf "  %3d) %s  %s  [%s]%s%s\n" "$((i + 1))" "${s_id[$i]:0:8}" "$t" \
+                "${s_paths[$i]}" "${s_tags[$i]:+  tags: ${s_tags[$i]}}" "$mark"
+        done
+        echo "------------------------------------------"
+        [ "$s_pages" -gt 1 ] && echo "  Page $((s_page + 1))/$s_pages   (N = next, P = previous)"
+        echo "  Enter = latest snapshot (1)"
+        echo "  0)  Back"
+        read -rp "  Choice: " schoice
+        schoice="${schoice:-1}"
+
+        case "$schoice" in
+            0)    return 1 ;;
+            [Nn]) [ $((s_page + 1)) -lt "$s_pages" ] && s_page=$((s_page + 1)) ;;
+            [Pp]) [ "$s_page" -gt 0 ] && s_page=$((s_page - 1)) ;;
+            *)
+                if [[ "$schoice" =~ ^[0-9]+$ ]] && [ "$schoice" -ge 1 ] && [ "$schoice" -le "$s_total" ]; then
+                    snap_id="${s_id[$((schoice - 1))]}"
+                    snap_time="${s_time[$((schoice - 1))]%%.*}"; snap_time="${snap_time/T/ }"
+                    break
+                fi
+                ;;
+        esac
+    done
+
     # --- Source (inside the backup) ---
     restic_browse "$snap_id" || return 1
     local src="$BROWSE_RESULT" src_type="$BROWSE_TYPE"
@@ -4035,10 +4104,12 @@ USAGE:  $S [FLAGS]    (flags can be combined)
   -R   Restore a folder or a single file from a snapshot (guided)
          1) choose the repository (main or any copy repo)
          2) choose the host (latest snapshot of each host)
-         3) browse the backup and pick a folder (or a single file)
-         4) browse this computer and pick the target folder
+         3) choose the snapshot (all snapshots of that host,
+            newest first; Enter = latest)
+         4) browse the backup and pick a folder (or a single file)
+         5) browse this computer and pick the target folder
             (T = type a path that does not exist yet)
-         5) check the summary: Enter / y = start, n = back to the menu
+         6) check the summary: Enter / y = start, n = back to the menu
          The CONTENT of the chosen backup folder is restored directly
          into the target folder. Example: backup folder /etc/nginx with
          target /etc/nginx restores to the original place; with target
